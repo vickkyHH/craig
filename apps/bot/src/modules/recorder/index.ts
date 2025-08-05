@@ -16,6 +16,8 @@ import { checkMaintenance } from '../../redis';
 import MetricsModule from '../metrics';
 import type UploadModule from '../upload';
 import Recording, { RecordingState } from './recording';
+import AudioServiceClient from './audio_service_client';
+import EnhancedRecording, { EnhancedRecordingState } from './enhanced_recording';
 
 type TRPCRouter = Router<
   unknown,
@@ -50,6 +52,7 @@ const RECORDING_TTL = 5 * 60 * 1000;
 
 export default class RecorderModule<T extends DexareClient<CraigBotConfig>> extends DexareModule<T> {
   recordings = new Map<string, Recording>();
+  enhancedRecordings = new Map<string, EnhancedRecording>();
   recordingPath: string;
   recordingsChecked = false;
   trpc = createTRPCClient<TRPCRouter>({
@@ -57,16 +60,27 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
     links: [httpLink({ url: 'http://localhost:2022' })]
   });
   cron: CronJob;
+  audioServiceClient: AudioServiceClient;
+  useEnhancedRecording: boolean;
 
   constructor(client: T) {
     super(client, {
       name: 'recorder',
-      description: 'Recording handler'
+      description: 'Recording handler with DiscordCoreAPI integration'
     });
 
     this.recordingPath = path.resolve(__dirname, '../../..', this.client.config.craig.recordingFolder);
     this.filePath = __filename;
     this.cron = new CronJob('* * * * *', this.onCron.bind(this), null, false, 'America/New_York');
+    
+    // Initialize audio service client
+    this.useEnhancedRecording = this.client.config.craig.useEnhancedRecording ?? true;
+    this.audioServiceClient = new AudioServiceClient(client, {
+      host: this.client.config.craig.audioService?.host ?? 'localhost',
+      port: this.client.config.craig.audioService?.port ?? 8080,
+      reconnectInterval: 5000,
+      maxReconnectAttempts: 10
+    });
   }
 
   get uploader() {
@@ -91,7 +105,17 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
     } catch (e) {
       this.logger.info('Recording folder not found, creating...');
       await mkdir(this.recordingPath);
-      return;
+    }
+
+    // Initialize audio service connection if enhanced recording is enabled
+    if (this.useEnhancedRecording) {
+      try {
+        await this.audioServiceClient.connect();
+        this.logger.info('Connected to audio service for enhanced recording');
+      } catch (error) {
+        this.logger.warn('Failed to connect to audio service, falling back to legacy recording:', error);
+        this.useEnhancedRecording = false;
+      }
     }
   }
 
@@ -106,6 +130,8 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
 
   onCron() {
     const now = Date.now();
+    
+    // Check legacy recordings
     for (const [guildID, recording] of this.recordings.entries()) {
       if (
         (recording.state === RecordingState.IDLE || recording.state === RecordingState.CONNECTING) &&
@@ -119,10 +145,31 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
         this.recordings.delete(guildID);
       }
     }
+    
+    // Check enhanced recordings
+    for (const [guildID, recording] of this.enhancedRecordings.entries()) {
+      if (
+        (recording.state === EnhancedRecordingState.IDLE || recording.state === EnhancedRecordingState.CONNECTING) &&
+        now - recording.createdAt.valueOf() > RECORDING_TTL
+      ) {
+        this.logger.warn(
+          `Enhanced recording ${recording.id} seems to be a dead recording, removing from map... (${guildID}:${recording.state}, by ${
+            recording.user.id
+          }, created ${recording.createdAt.toISOString()})`
+        );
+        this.enhancedRecordings.delete(guildID);
+      }
+    }
   }
 
   find(id: string) {
+    // Check legacy recordings
     for (const recording of this.recordings.values()) {
+      if (recording.id === id) return recording;
+    }
+    
+    // Check enhanced recordings
+    for (const recording of this.enhancedRecordings.values()) {
       if (recording.id === id) return recording;
     }
   }
@@ -213,13 +260,23 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
   }
 
   onVoiceStateUpdate(_: any, member: Eris.Member, oldState: Eris.OldVoiceState) {
+    // Check legacy recordings
     const recording = this.recordings.get(member.guild.id);
-    if (!recording) return;
+    if (recording) {
+      recording.onVoiceStateUpdate(member, oldState);
+      return;
+    }
 
-    recording.onVoiceStateUpdate(member, oldState);
+    // Enhanced recordings handle voice state updates via the audio service
+    const enhancedRecording = this.enhancedRecordings.get(member.guild.id);
+    if (enhancedRecording) {
+      // Voice state updates are handled by the audio service for enhanced recordings
+      // The audio service will send events via WebSocket
+    }
   }
 
   async onGuildLeave(_: any, guild: Eris.PossiblyUncachedGuild) {
+    // Handle legacy recordings
     if (this.recordings.has(guild.id)) {
       const recording = this.recordings.get(guild.id)!;
       this.logger.warn(`Left guild ${guild.id} during a recording... (${recording.id})`);
@@ -228,10 +285,22 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
       await recording.stop(true).catch(() => {});
       await recording.updateMessage();
     }
+    
+    // Handle enhanced recordings
+    if (this.enhancedRecordings.has(guild.id)) {
+      const recording = this.enhancedRecordings.get(guild.id)!;
+      this.logger.warn(`Left guild ${guild.id} during an enhanced recording... (${recording.id})`);
+      recording.state = EnhancedRecordingState.ERROR;
+      recording.stateDescription = '⚠️ This guild went unavailable during recording! To prevent further errors, this recording has ended.';
+      await recording.stop(true).catch(() => {});
+      await recording.updateMessage();
+    }
   }
 
   async onGuildUnavailable(_: any, guild: Eris.UnavailableGuild) {
     this.logger.warn(`Guild ${guild.id} is now unavailable...`);
+    
+    // Handle legacy recordings
     if (this.recordings.has(guild.id)) {
       const recording = this.recordings.get(guild.id)!;
       this.logger.warn(`Guild ${guild.id} went unavailable during a recording... (${recording.id})`);
@@ -240,5 +309,45 @@ export default class RecorderModule<T extends DexareClient<CraigBotConfig>> exte
       await recording.stop(true).catch(() => {});
       await recording.updateMessage();
     }
+    
+    // Handle enhanced recordings
+    if (this.enhancedRecordings.has(guild.id)) {
+      const recording = this.enhancedRecordings.get(guild.id)!;
+      this.logger.warn(`Guild ${guild.id} went unavailable during an enhanced recording... (${recording.id})`);
+      recording.state = EnhancedRecordingState.ERROR;
+      recording.stateDescription = '⚠️ This guild went unavailable during recording! To prevent further errors, this recording has ended.';
+      await recording.stop(true).catch(() => {});
+      await recording.updateMessage();
+    }
+  }
+
+  // Enhanced recording creation method
+  async createEnhancedRecording(
+    channel: Eris.StageChannel | Eris.VoiceChannel,
+    user: Eris.User,
+    auto = false
+  ): Promise<EnhancedRecording> {
+    if (this.enhancedRecordings.has(channel.guild.id)) {
+      throw new Error('An enhanced recording is already active in this guild');
+    }
+
+    if (!this.useEnhancedRecording || !this.audioServiceClient.isConnected()) {
+      throw new Error('Enhanced recording is not available');
+    }
+
+    const recording = new EnhancedRecording(this, this.audioServiceClient, channel, user, auto);
+    this.enhancedRecordings.set(channel.guild.id, recording);
+    
+    return recording;
+  }
+
+  // Method to check if enhanced recording is available
+  isEnhancedRecordingAvailable(): boolean {
+    return this.useEnhancedRecording && this.audioServiceClient.isConnected();
+  }
+
+  // Method to get recording (legacy or enhanced)
+  getRecording(guildId: string): Recording | EnhancedRecording | undefined {
+    return this.recordings.get(guildId) || this.enhancedRecordings.get(guildId);
   }
 }

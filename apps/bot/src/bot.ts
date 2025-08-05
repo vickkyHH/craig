@@ -44,6 +44,12 @@ export interface CraigBotConfig extends BaseConfig {
     sizeLimitWeb: number;
     sizeLimitWebOpus: number;
     inviteID?: string;
+    useEnhancedRecording?: boolean;
+    audioService?: {
+      host: string;
+      port: number;
+      token?: string;
+    };
     webapp: {
       on: boolean;
       url: string;
